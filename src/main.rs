@@ -16,7 +16,10 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
 use crate::ethereum::EthereumClient;
-use crate::tools::{GetBalanceInput, GetBalanceOutput, format_balance};
+use crate::tools::{
+    GetBalanceInput, GetBalanceOutput, format_balance,
+    GetTokenPriceInput, GetTokenPriceOutput, calculate_price,
+};
 
 /// DeFi Agent 服务
 #[derive(Clone)]
@@ -108,9 +111,132 @@ impl DefiAgentService {
             }
         }
     }
+
+    /// Get Token Price 工具 - 查询代币价格
+    #[tool(description = "从 Uniswap V2 查询代币价格")]
+    async fn get_token_price(
+        &self,
+        Parameters(input): Parameters<GetTokenPriceInput>,
+    ) -> Result<CallToolResult, McpError> {
+        tracing::info!(
+            token_address = ?input.token_address,
+            base_token_address = ?input.base_token_address,
+            "get_token_price 工具被调用"
+        );
+
+        // 查询价格
+        let result = self.query_token_price(input).await;
+
+        match result {
+            Ok(output) => {
+                let response = serde_json::to_string_pretty(&output)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+                Ok(CallToolResult::success(vec![Content::text(response)]))
+            }
+            Err(e) => {
+                tracing::error!("查询价格失败: {}", e);
+                Err(McpError::internal_error(format!("查询价格失败: {}", e), None))
+            }
+        }
+    }
 }
 
 impl DefiAgentService {
+    /// 查询代币价格的内部实现
+    async fn query_token_price(&self, input: GetTokenPriceInput) -> anyhow::Result<GetTokenPriceOutput> {
+        let token_address = input.token_address.clone();
+
+        // 确定基准代币地址（默认使用 WETH）
+        let base_token_address = input.base_token_address
+            .unwrap_or_else(|| self.config.weth_address.clone());
+
+        tracing::info!(token_address = %token_address, base_token_address = %base_token_address, "查询代币价格");
+
+        // 获取 Uniswap V2 Factory 地址
+        // 根据 Chain ID 选择正确的 Factory 地址
+        let factory_address = if self.config.chain_id == 1 {
+            // 以太坊主网
+            "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"
+        } else if self.config.chain_id == 11155111 {
+            // Sepolia 测试网
+            "0x7E0987E5b3a30e3f2828572Bb659A548460a3003"
+        } else {
+            // 默认使用主网地址
+            "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"
+        };
+
+        tracing::debug!(factory_address = %factory_address, chain_id = self.config.chain_id, "使用 Uniswap V2 Factory");
+
+        // 查询交易对地址
+        let pair_address = self.eth_client
+            .get_uniswap_pair(factory_address, &token_address, &base_token_address)
+            .await?;
+
+        // 将地址转换为字符串（使用 Display trait，不是 Debug）
+        let pair_address_str = format!("{:#x}", pair_address);
+        tracing::debug!(pair_address = %pair_address_str, "找到交易对");
+
+        // 获取交易对的 token0 和 token1
+        let (token0, token1) = self.eth_client
+            .get_uniswap_tokens(&pair_address_str)
+            .await
+            .map_err(|e| anyhow::anyhow!("查询交易对代币失败: {}", e))?;
+
+        // 获取储备量
+        let (reserve0, reserve1, _timestamp) = self.eth_client
+            .get_uniswap_reserves(&pair_address_str)
+            .await
+            .map_err(|e| anyhow::anyhow!("查询储备量失败: {}", e))?;
+
+        tracing::debug!(reserve0 = %reserve0, reserve1 = %reserve1, "获取储备量");
+
+        // 确定哪个是目标代币，哪个是基准代币
+        let token_address_parsed: ethers::types::Address = token_address
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效的代币地址: {}", token_address))?;
+        let base_token_address_parsed: ethers::types::Address = base_token_address
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效的基准代币地址: {}", base_token_address))?;
+
+        let (reserve_token, reserve_base) = if token0 == token_address_parsed {
+            (reserve0, reserve1)
+        } else {
+            (reserve1, reserve0)
+        };
+
+        // 获取代币信息
+        let token_decimals = self.eth_client.get_token_decimals(&token_address).await?;
+        let token_symbol = self.eth_client.get_token_symbol(&token_address).await?;
+        let token_name = self.eth_client.get_token_name(&token_address).await.ok();
+
+        let base_decimals = self.eth_client.get_token_decimals(&base_token_address).await?;
+        let base_symbol = self.eth_client.get_token_symbol(&base_token_address).await?;
+
+        // 计算价格
+        let price = calculate_price(reserve_token, reserve_base, token_decimals, base_decimals);
+
+        // 获取当前区块号
+        let block_number = self.eth_client.get_block_number().await?;
+
+        Ok(GetTokenPriceOutput {
+            token_address,
+            token_symbol,
+            token_name,
+            base_token_address,
+            base_token_symbol: base_symbol,
+            price,
+            price_raw: format!("{} / {}", reserve_base, reserve_token),
+            pair_address: pair_address_str,
+            token0: format!("{:#x}", token0),
+            token1: format!("{:#x}", token1),
+            reserve0: reserve0.to_string(),
+            reserve1: reserve1.to_string(),
+            block_number: block_number.as_u64(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
     /// 查询余额的内部实现
     async fn query_balance(&self, input: GetBalanceInput) -> anyhow::Result<GetBalanceOutput> {
         let address = input.address.clone();
@@ -189,6 +315,7 @@ impl ServerHandler for DefiAgentService {
                 "MCP DeFi Agent - 以太坊 DeFi 操作工具集。\n\
                  支持的功能：\n\
                  - get_balance: 查询 ETH 和 ERC20 代币余额\n\
+                 - get_token_price: 从 Uniswap V2 查询代币价格\n\
                  - echo: 测试连接\n\
                  - ping: 健康检查\n\
                  更多功能即将推出..."

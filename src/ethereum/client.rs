@@ -263,6 +263,143 @@ impl EthereumClient {
     pub fn provider(&self) -> &Provider<Http> {
         &self.provider
     }
+
+    /// 获取 Uniswap V2 交易对地址
+    ///
+    /// # 参数
+    ///
+    /// * `factory_address` - Uniswap V2 Factory 合约地址
+    /// * `token_a` - 代币 A 地址
+    /// * `token_b` - 代币 B 地址
+    ///
+    /// # 返回
+    ///
+    /// 返回交易对地址
+    pub async fn get_uniswap_pair(
+        &self,
+        factory_address: &str,
+        token_a: &str,
+        token_b: &str,
+    ) -> Result<Address> {
+        tracing::debug!(
+            factory_address = %factory_address,
+            token_a = %token_a,
+            token_b = %token_b,
+            "查询 Uniswap 交易对"
+        );
+
+        // 解析地址
+        let factory_address_parsed: Address = factory_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(factory_address.to_string()))?;
+        let token_a_parsed: Address = token_a
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(token_a.to_string()))?;
+        let token_b_parsed: Address = token_b
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(token_b.to_string()))?;
+
+        // 创建 Factory 合约实例
+        let factory = super::contracts::uniswap::UniswapFactory::new(
+            factory_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 查询交易对地址
+        let pair_address = factory
+            .get_pair(token_a_parsed, token_b_parsed)
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+
+        // 检查交易对是否存在
+        if pair_address.is_zero() {
+            return Err(DeFiError::ContractError(
+                "交易对不存在".to_string()
+            ));
+        }
+
+        tracing::debug!(pair_address = %pair_address, "交易对查询成功");
+
+        Ok(pair_address)
+    }
+
+    /// 获取 Uniswap V2 交易对储备量
+    ///
+    /// # 参数
+    ///
+    /// * `pair_address` - 交易对地址
+    ///
+    /// # 返回
+    ///
+    /// 返回 (reserve0, reserve1, blockTimestampLast)
+    pub async fn get_uniswap_reserves(
+        &self,
+        pair_address: &str,
+    ) -> Result<(U256, U256, u32)> {
+        tracing::debug!(pair_address = %pair_address, "查询 Uniswap 储备量");
+
+        // 解析地址
+        let pair_address_parsed: Address = pair_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(pair_address.to_string()))?;
+
+        // 创建 Pair 合约实例
+        let pair = super::contracts::uniswap::UniswapPair::new(
+            pair_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 查询储备量
+        let (reserve0, reserve1, timestamp) = pair
+            .get_reserves()
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+
+        tracing::debug!(reserve0 = %reserve0, reserve1 = %reserve1, timestamp, "储备量查询成功");
+
+        Ok((reserve0, reserve1, timestamp))
+    }
+
+    /// 获取 Uniswap V2 交易对的 token0 和 token1
+    ///
+    /// # 参数
+    ///
+    /// * `pair_address` - 交易对地址
+    ///
+    /// # 返回
+    ///
+    /// 返回 (token0, token1)
+    pub async fn get_uniswap_tokens(
+        &self,
+        pair_address: &str,
+    ) -> Result<(Address, Address)> {
+        tracing::debug!(pair_address = %pair_address, "查询 Uniswap 交易对代币");
+
+        // 解析地址
+        let pair_address_parsed: Address = pair_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(pair_address.to_string()))?;
+
+        // 创建 Pair 合约实例
+        let pair = super::contracts::uniswap::UniswapPair::new(
+            pair_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 查询 token0 和 token1
+        let token0 = pair
+            .token0()
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+        let token1 = pair
+            .token1()
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+
+        tracing::debug!(token0 = %token0, token1 = %token1, "交易对代币查询成功");
+
+        Ok((token0, token1))
+    }
 }
 
 #[cfg(test)]
