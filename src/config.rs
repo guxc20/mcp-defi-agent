@@ -30,11 +30,17 @@ impl Config {
     /// 从环境变量加载配置
     pub fn from_env() -> Result<Self> {
         // 加载 .env 文件（如果存在）
-        let _ = dotenvy::dotenv();
+        match dotenvy::dotenv() {
+            Ok(path) => eprintln!("✅ 加载 .env 文件: {:?}", path),
+            Err(e) => eprintln!("⚠️  无法加载 .env 文件: {}", e),
+        }
         
+        let eth_rpc_url = env::var("ETH_RPC_URL")
+            .context("ETH_RPC_URL 环境变量未设置")?;
+        eprintln!("🔍 读取到的 ETH_RPC_URL: {}", eth_rpc_url);
+
         let config = Config {
-            eth_rpc_url: env::var("ETH_RPC_URL")
-                .context("ETH_RPC_URL 环境变量未设置")?,
+            eth_rpc_url,
             
             eth_private_key: env::var("ETH_PRIVATE_KEY")
                 .context("ETH_PRIVATE_KEY 环境变量未设置")?,
@@ -72,9 +78,15 @@ impl Config {
             anyhow::bail!("ETH_RPC_URL 必须以 http:// 或 https:// 开头");
         }
         
-        // 验证私钥格式（应该是 0x 开头的 64 个十六进制字符）
-        if !self.eth_private_key.starts_with("0x") || self.eth_private_key.len() != 66 {
-            anyhow::bail!("ETH_PRIVATE_KEY 格式无效（应该是 0x 开头的 66 个字符）");
+        // 验证私钥格式（可以是 0x 开头的 66 个字符，或者 64 个十六进制字符）
+        let key_len = if self.eth_private_key.starts_with("0x") {
+            self.eth_private_key.len()
+        } else {
+            self.eth_private_key.len() + 2 // 假设没有 0x 前缀
+        };
+
+        if key_len != 66 {
+            anyhow::bail!("ETH_PRIVATE_KEY 格式无效（应该是 64 个十六进制字符，可选 0x 前缀）");
         }
         
         // 验证地址格式
