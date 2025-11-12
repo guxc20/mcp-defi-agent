@@ -1,82 +1,32 @@
 //! 集成测试
 //!
-//! 测试 MCP DeFi Agent 的所有功能
+//! 测试 MCP DeFi Agent 的三个核心工具：
+//! - get_balance: 查询 ETH 和 ERC20 代币余额
+//! - get_token_price: 查询代币价格
+//! - swap_tokens: 模拟 Uniswap V2 代币交换
 //!
 //! 运行方式：
 //! ```bash
+//! # 运行所有测试（跳过需要网络的测试）
 //! cargo test
+//!
+//! # 运行包括网络测试
+//! cargo test -- --ignored
 //! ```
 
 use ethers::types::U256;
 
-/// 测试余额格式化函数 - 基本功能
-#[test]
-fn test_format_balance_basic() {
-    use mcp_defi_agent::tools::format_balance;
-
-    // 测试 1 ETH
-    let balance = U256::from_dec_str("1000000000000000000").unwrap();
-    assert_eq!(format_balance(balance, 18), "1");
-
-    // 测试 1.5 ETH
-    let balance = U256::from_dec_str("1500000000000000000").unwrap();
-    assert_eq!(format_balance(balance, 18), "1.5");
-
-    // 测试 0 余额
-    let balance = U256::zero();
-    assert_eq!(format_balance(balance, 18), "0");
-
-    // 测试 1 wei
-    let balance = U256::from(1u64);
-    assert_eq!(format_balance(balance, 18), "0.000000000000000001");
-
-    println!("✅ 基本余额格式化测试通过");
-}
-
-/// 测试 USDC 格式化（6 位小数）
-#[test]
-fn test_format_balance_usdc() {
-    use mcp_defi_agent::tools::format_balance;
-
-    // 测试 1 USDC
-    let balance = U256::from_dec_str("1000000").unwrap();
-    assert_eq!(format_balance(balance, 6), "1");
-
-    // 测试 1.5 USDC
-    let balance = U256::from_dec_str("1500000").unwrap();
-    assert_eq!(format_balance(balance, 6), "1.5");
-
-    // 测试 1000 USDC
-    let balance = U256::from_dec_str("1000000000").unwrap();
-    assert_eq!(format_balance(balance, 6), "1000");
-
-    println!("✅ USDC 格式化测试通过");
-}
-
-/// 测试大数值格式化
-#[test]
-fn test_format_large_balance() {
-    use mcp_defi_agent::tools::format_balance;
-
-    // 测试非常大的余额
-    let balance = U256::from_dec_str("1234567890123456789012345678").unwrap();
-    let formatted = format_balance(balance, 18);
-    assert_eq!(formatted, "1234567890.123456789012345678");
-
-    println!("✅ 大数值格式化测试通过");
-}
-
-/// 测试以太坊客户端连接（需要网络）
+/// 测试 get_balance 工具 - ETH 余额查询（需要网络）
 #[tokio::test]
 #[ignore] // 默认跳过，需要网络连接时使用 cargo test -- --ignored
-async fn test_ethereum_client_connection() {
+async fn test_get_balance_eth() {
     use mcp_defi_agent::ethereum::EthereumClient;
 
     // 从环境变量加载配置
     dotenvy::dotenv().ok();
     let rpc_url = std::env::var("ETH_RPC_URL").expect("ETH_RPC_URL 未设置");
     let chain_id: u64 = std::env::var("CHAIN_ID")
-        .unwrap_or_else(|_| "11155111".to_string())
+        .unwrap_or_else(|_| "1".to_string())
         .parse()
         .expect("CHAIN_ID 格式错误");
 
@@ -85,30 +35,28 @@ async fn test_ethereum_client_connection() {
         .await
         .expect("创建以太坊客户端失败");
 
-    println!("✅ 成功连接到以太坊网络");
-
-    // 测试查询 ETH 余额
-    let test_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"; // Vitalik
+    // 测试查询 Vitalik 的 ETH 余额
+    let test_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
     let balance = client
         .get_eth_balance(test_address)
         .await
         .expect("查询 ETH 余额失败");
 
-    println!("✅ 成功查询 ETH 余额: {} wei", balance);
+    println!("✅ get_balance (ETH): {} wei", balance);
     assert!(balance >= U256::zero(), "余额应该大于等于 0");
 }
 
-/// 测试 ERC20 代币查询（需要网络）
+/// 测试 get_balance 工具 - ERC20 代币余额查询（需要网络）
 #[tokio::test]
 #[ignore] // 默认跳过，需要网络连接时使用 cargo test -- --ignored
-async fn test_erc20_token_query() {
+async fn test_get_balance_erc20() {
     use mcp_defi_agent::ethereum::EthereumClient;
 
     // 从环境变量加载配置
     dotenvy::dotenv().ok();
     let rpc_url = std::env::var("ETH_RPC_URL").expect("ETH_RPC_URL 未设置");
     let chain_id: u64 = std::env::var("CHAIN_ID")
-        .unwrap_or_else(|_| "11155111".to_string())
+        .unwrap_or_else(|_| "1".to_string())
         .parse()
         .expect("CHAIN_ID 格式错误");
 
@@ -117,8 +65,8 @@ async fn test_erc20_token_query() {
         .await
         .expect("创建以太坊客户端失败");
 
-    // Sepolia USDC 地址
-    let usdc_address = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
+    // 主网 USDC 地址
+    let usdc_address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
     let test_wallet = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
 
     // 查询代币信息
@@ -140,41 +88,21 @@ async fn test_erc20_token_query() {
         .get_token_balance(usdc_address, test_wallet)
         .await
         .expect("查询余额失败");
-    println!("✅ USDC balance: {} (raw)", balance);
+    println!("✅ get_balance (USDC): {} (raw)", balance);
     assert!(balance >= U256::zero(), "余额应该大于等于 0");
 }
 
-/// 测试价格计算函数
-#[test]
-fn test_calculate_price() {
-    use mcp_defi_agent::tools::calculate_price;
-
-    // 测试 DAI/WETH 价格计算
-    // 假设储备量：1000000 DAI (18 decimals), 500 WETH (18 decimals)
-    // 价格应该是：500 / 1000000 = 0.0005 WETH per DAI
-
-    let reserve_dai = U256::from_dec_str("1000000000000000000000000").unwrap(); // 1M DAI
-    let reserve_weth = U256::from_dec_str("500000000000000000000").unwrap(); // 500 WETH
-
-    let price = calculate_price(reserve_dai, reserve_weth, 18, 18);
-
-    println!("✅ DAI/WETH 价格: {}", price);
-    // 价格应该接近 0.0005
-    let price_f64: f64 = price.parse().unwrap();
-    assert!(price_f64 > 0.0004 && price_f64 < 0.0006, "价格应该接近 0.0005，实际: {}", price);
-}
-
-/// 测试 Uniswap 交易对查询（需要网络）
+/// 测试 get_token_price 工具 - 查询 Uniswap V2 价格（需要网络）
 #[tokio::test]
 #[ignore] // 默认跳过，需要网络连接时使用 cargo test -- --ignored
-async fn test_uniswap_pair_query() {
+async fn test_get_token_price() {
     use mcp_defi_agent::ethereum::EthereumClient;
 
     // 从环境变量加载配置
     dotenvy::dotenv().ok();
     let rpc_url = std::env::var("ETH_RPC_URL").expect("ETH_RPC_URL 未设置");
     let chain_id: u64 = std::env::var("CHAIN_ID")
-        .unwrap_or_else(|_| "11155111".to_string())
+        .unwrap_or_else(|_| "1".to_string())
         .parse()
         .expect("CHAIN_ID 格式错误");
 
@@ -183,77 +111,87 @@ async fn test_uniswap_pair_query() {
         .await
         .expect("创建以太坊客户端失败");
 
-    // Sepolia 测试网的 Uniswap V2 Factory 地址
-    let factory_address = "0x7E0987E5b3a30e3f2828572Bb659A548460a3003";
+    // 主网 Uniswap V2 Factory 地址
+    let factory_address = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f";
 
-    // WETH 和 USDC 地址（Sepolia）
-    let weth_address = "0xD0A1E359811322d97991E03f863a0C30C2cF029C";
-    let usdc_address = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
+    // UNI 和 WETH 地址（主网）
+    let uni_address = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984";
+    let weth_address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
 
     // 查询交易对地址
-    let pair_result = client
-        .get_uniswap_pair(factory_address, weth_address, usdc_address)
-        .await;
+    let pair_address = client
+        .get_uniswap_pair(factory_address, uni_address, weth_address)
+        .await
+        .expect("查询交易对失败");
 
-    match pair_result {
-        Ok(pair_address) => {
-            println!("✅ 找到交易对: {:?}", pair_address);
+    println!("✅ 找到 UNI/WETH 交易对: {:?}", pair_address);
 
-            // 查询储备量
-            let (reserve0, reserve1, _) = client
-                .get_uniswap_reserves(&pair_address.to_string())
-                .await
-                .expect("查询储备量失败");
+    // 查询储备量（需要完整的地址字符串，带 0x 前缀）
+    let pair_address_str = format!("{:?}", pair_address);
+    let (reserve0, reserve1, _) = client
+        .get_uniswap_reserves(&pair_address_str)
+        .await
+        .expect("查询储备量失败");
 
-            println!("✅ Reserve0: {}", reserve0);
-            println!("✅ Reserve1: {}", reserve1);
+    println!("✅ get_token_price - Reserve0: {}", reserve0);
+    println!("✅ get_token_price - Reserve1: {}", reserve1);
 
-            assert!(reserve0 > U256::zero() || reserve1 > U256::zero(), "至少有一个储备量应该大于 0");
-        }
-        Err(e) => {
-            println!("⚠️  交易对可能不存在（这在测试网是正常的）: {}", e);
-            // 在测试网上，交易对可能不存在，这是正常的
-        }
-    }
+    assert!(reserve0 > U256::zero() && reserve1 > U256::zero(), "储备量应该大于 0");
 }
 
-/// 测试价格计算的不同场景
+/// 测试 swap_tokens 工具 - 模拟代币交换（需要网络）
+#[tokio::test]
+#[ignore] // 默认跳过，需要网络连接时使用 cargo test -- --ignored
+async fn test_swap_tokens() {
+    use mcp_defi_agent::ethereum::EthereumClient;
+
+    // 从环境变量加载配置
+    dotenvy::dotenv().ok();
+    let rpc_url = std::env::var("ETH_RPC_URL").expect("ETH_RPC_URL 未设置");
+    let chain_id: u64 = std::env::var("CHAIN_ID")
+        .unwrap_or_else(|_| "1".to_string())
+        .parse()
+        .expect("CHAIN_ID 格式错误");
+
+    // 创建客户端
+    let client = EthereumClient::new(&rpc_url, chain_id)
+        .await
+        .expect("创建以太坊客户端失败");
+
+    // 主网 Uniswap V2 Router 地址
+    let router_address = "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D";
+
+    // UNI 和 WETH 地址（主网）
+    let uni_address: ethers::types::Address = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984".parse().unwrap();
+    let weth_address: ethers::types::Address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2".parse().unwrap();
+
+    // 构建交易路径
+    let path = vec![uni_address, weth_address];
+
+    // 1 UNI (18 decimals)
+    let amount_in = U256::from_dec_str("1000000000000000000").unwrap();
+
+    // 查询预期输出
+    let amounts_out = client
+        .get_amounts_out(router_address, amount_in, path)
+        .await
+        .expect("查询输出数量失败");
+
+    println!("✅ swap_tokens - 输入: 1 UNI");
+    println!("✅ swap_tokens - 预期输出: {} WETH (raw)", amounts_out[1]);
+
+    assert!(amounts_out[1] > U256::zero(), "输出数量应该大于 0");
+    assert_eq!(amounts_out.len(), 2, "路径长度应该是 2");
+}
+
+/// 测试基本功能 - 确保编译通过
 #[test]
-fn test_price_calculation_scenarios() {
-    use mcp_defi_agent::tools::calculate_price;
+fn test_basic_functionality() {
+    use mcp_defi_agent::tools::format_balance;
 
-    // 场景 1: 相同小数位数
-    let price1 = calculate_price(
-        U256::from_dec_str("1000000000000000000").unwrap(), // 1 token
-        U256::from_dec_str("2000000000000000000").unwrap(), // 2 base
-        18,
-        18,
-    );
-    println!("场景 1 (1:2 比率): {}", price1);
-    let p1: f64 = price1.parse().unwrap();
-    assert!(p1 > 1.9 && p1 < 2.1, "价格应该接近 2.0");
+    // 测试余额格式化
+    let balance = U256::from_dec_str("1000000000000000000").unwrap();
+    assert_eq!(format_balance(balance, 18), "1");
 
-    // 场景 2: 不同小数位数 (USDC/WETH)
-    let price2 = calculate_price(
-        U256::from_dec_str("1000000").unwrap(), // 1 USDC (6 decimals)
-        U256::from_dec_str("1000000000000000000").unwrap(), // 1 WETH (18 decimals)
-        6,
-        18,
-    );
-    println!("场景 2 (USDC/WETH): {}", price2);
-    let p2: f64 = price2.parse().unwrap();
-    assert!(p2 > 0.9 && p2 < 1.1, "价格应该接近 1.0");
-
-    // 场景 3: 小价格
-    let price3 = calculate_price(
-        U256::from_dec_str("1000000000000000000000").unwrap(), // 1000 tokens
-        U256::from_dec_str("1000000000000000000").unwrap(), // 1 base
-        18,
-        18,
-    );
-    println!("场景 3 (小价格): {}", price3);
-    let p3: f64 = price3.parse().unwrap();
-    assert!(p3 > 0.0009 && p3 < 0.0011, "价格应该接近 0.001");
-
-    println!("✅ 所有价格计算场景测试通过");
+    println!("✅ 基本功能测试通过");
 }

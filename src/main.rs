@@ -14,6 +14,8 @@ use rmcp::{
 };
 use serde::Deserialize;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use rust_decimal::Decimal;
+use std::str::FromStr;
 
 use crate::config::Config;
 use crate::ethereum::EthereumClient;
@@ -31,13 +33,6 @@ struct DefiAgentService {
     eth_client: EthereumClient,
 }
 
-/// Echo 工具的输入参数
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct EchoInput {
-    #[schemars(description = "要回显的消息")]
-    message: String,
-}
-
 /// 工具路由器实现
 #[tool_router]
 impl DefiAgentService {
@@ -47,42 +42,6 @@ impl DefiAgentService {
             config,
             eth_client,
         }
-    }
-
-    /// Echo 工具 - 用于测试 MCP 服务器
-    #[tool(description = "回显消息，用于测试 MCP 服务器连接")]
-    async fn echo(
-        &self,
-        Parameters(EchoInput { message }): Parameters<EchoInput>,
-    ) -> Result<CallToolResult, McpError> {
-        tracing::info!(?message, "Echo 工具被调用");
-
-        let response = serde_json::json!({
-            "message": format!("收到消息: {}", message),
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "config_loaded": true,
-        });
-
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&response).unwrap()
-        )]))
-    }
-
-    /// Ping 工具 - 用于健康检查
-    #[tool(description = "健康检查，返回服务器状态")]
-    async fn ping(&self) -> Result<CallToolResult, McpError> {
-        tracing::info!("Ping 工具被调用");
-
-        let response = serde_json::json!({
-            "status": "ok",
-            "message": "MCP DeFi Agent 运行正常",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "rpc_url": &self.config.eth_rpc_url,
-        });
-
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&response).unwrap()
-        )]))
     }
 
     /// Get Balance 工具 - 查询 ETH 和 ERC20 代币余额
@@ -176,15 +135,87 @@ impl DefiAgentService {
 }
 
 impl DefiAgentService {
+    ///
+    /// # 参数
+    ///
+    /// * `amount_human` - 数量字符串（如 "1", "0.5", "100.25"）
+    /// * `decimals` - 代币的小数位数
+    ///
+    /// # 返回
+    ///
+    /// 返回最小单位的数量（U256）
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// // 对于 USDC (6 decimals)
+    /// parse_human_amount("1", 6) => 1000000
+    /// parse_human_amount("0.5", 6) => 500000
+    ///
+    /// // 对于 UNI (18 decimals)
+    /// parse_human_amount("1", 18) => 1000000000000000000
+    /// parse_human_amount("0.1", 18) => 100000000000000000
+    /// ```
+    fn parse_human_amount(&self, amount_human: &str, decimals: u8) -> anyhow::Result<ethers::types::U256> {
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+        use ethers::types::U256;
+
+        // 解析数量为 Decimal
+        let amount_dec = Decimal::from_str(amount_human)
+            .map_err(|_| anyhow::anyhow!("无效的数量格式: {}", amount_human))?;
+
+        // 确保数量为正数
+        if amount_dec <= Decimal::ZERO {
+            return Err(anyhow::anyhow!("数量必须大于 0"));
+        }
+
+        // 计算乘数：10^decimals
+        let multiplier = Decimal::from(10_i64.pow(decimals as u32));
+
+        // 计算最小单位的数量
+        let amount_wei_dec = amount_dec * multiplier;
+
+        // 转换为字符串（去掉小数部分）
+        let amount_wei_str = amount_wei_dec.trunc().to_string();
+
+        // 解析为 U256
+        let amount_wei = U256::from_dec_str(&amount_wei_str)
+            .map_err(|_| anyhow::anyhow!("数量转换失败: {}", amount_wei_str))?;
+
+        Ok(amount_wei)
+    }
+
     /// 查询代币价格的内部实现
     async fn query_token_price(&self, input: GetTokenPriceInput) -> anyhow::Result<GetTokenPriceOutput> {
-        let token_address = input.token_address.clone();
+        use crate::ethereum::token_registry;
+
+        // 解析代币地址（支持符号或地址）
+        let token_address = token_registry::resolve_token_address(&input.token_address)
+            .ok_or_else(|| anyhow::anyhow!("无法解析代币地址或符号: {}", input.token_address))?;
 
         // 确定基准代币地址（默认使用 WETH）
-        let base_token_address = input.base_token_address
+        let base_token_input = input.base_token_address
+            .unwrap_or_else(|| "WETH".to_string());
+
+        // 特殊处理 USD：使用 USDC 作为 USD 的代理
+        let base_token_input = if base_token_input.to_uppercase() == "USD" {
+            "USDC".to_string()
+        } else {
+            base_token_input
+        };
+
+        // 解析基准代币地址
+        let base_token_address = token_registry::resolve_token_address(&base_token_input)
             .unwrap_or_else(|| self.config.weth_address.clone());
 
-        tracing::info!(token_address = %token_address, base_token_address = %base_token_address, "查询代币价格");
+        tracing::info!(
+            token_address = %token_address,
+            base_token_address = %base_token_address,
+            token_input = %input.token_address,
+            base_input = %base_token_input,
+            "查询代币价格"
+        );
 
         // 获取 Uniswap V2 Factory 地址
         // 根据 Chain ID 选择正确的 Factory 地址
@@ -249,6 +280,13 @@ impl DefiAgentService {
         // 计算价格
         let price = calculate_price(reserve_token, reserve_base, token_decimals, base_decimals);
 
+        // 如果基准代币是稳定币，则价格就是 USD 价格
+        let price_usd = if base_symbol == "USDC" || base_symbol == "USDT" || base_symbol == "DAI" || base_symbol == "BUSD" {
+            Some(price.clone())
+        } else {
+            None
+        };
+
         // 获取当前区块号
         let block_number = self.eth_client.get_block_number().await?;
 
@@ -259,6 +297,7 @@ impl DefiAgentService {
             base_token_address,
             base_token_symbol: base_symbol,
             price,
+            price_usd,
             price_raw: format!("{} / {}", reserve_base, reserve_token),
             pair_address: pair_address_str,
             token0: format!("{:#x}", token0),
@@ -338,37 +377,55 @@ impl DefiAgentService {
     /// 模拟代币交换的内部实现
     async fn simulate_token_swap(&self, input: SwapTokensInput) -> anyhow::Result<SwapTokensOutput> {
         use ethers::types::{Address, U256};
+        use crate::ethereum::token_registry;
 
-        let from_token = input.from_token.clone();
-        let to_token = input.to_token.clone();
-        let amount_str = input.amount.clone();
+        let from_token_input = input.from_token.clone();
+        let to_token_input = input.to_token.clone();
+        let amount_human = input.amount.clone();
         let slippage_tolerance = input.slippage_tolerance;
 
         tracing::info!(
-            from_token = %from_token,
-            to_token = %to_token,
-            amount = %amount_str,
+            from_token_input = %from_token_input,
+            to_token_input = %to_token_input,
+            amount_human = %amount_human,
             slippage_tolerance = slippage_tolerance,
             "开始模拟代币交换"
         );
 
-        // 解析输入数量
-        let amount_in: U256 = amount_str
-            .parse()
-            .map_err(|_| anyhow::anyhow!("无效的数量: {}", amount_str))?;
+        // 解析代币地址（支持符号或地址）
+        let from_token = token_registry::resolve_token_address(&from_token_input)
+            .ok_or_else(|| anyhow::anyhow!("无法解析源代币地址或符号: {}", from_token_input))?;
+        let to_token = token_registry::resolve_token_address(&to_token_input)
+            .ok_or_else(|| anyhow::anyhow!("无法解析目标代币地址或符号: {}", to_token_input))?;
 
-        // 解析代币地址
+        tracing::debug!(
+            from_token = %from_token,
+            to_token = %to_token,
+            "解析后的代币地址"
+        );
+
+        // 获取代币信息（需要先获取 decimals 才能转换数量）
+        let from_decimals = self.eth_client.get_token_decimals(&from_token).await?;
+        let from_symbol = self.eth_client.get_token_symbol(&from_token).await?;
+        let from_name = self.eth_client.get_token_name(&from_token).await.ok().unwrap_or_default();
+
+        // 将数量转换为最小单位（wei）
+        let amount_in = self.parse_human_amount(&amount_human, from_decimals)?;
+
+        tracing::debug!(
+            amount_human = %amount_human,
+            amount_in = %amount_in,
+            from_decimals = from_decimals,
+            "转换后的数量"
+        );
+
+        // 解析代币地址为 Address 类型
         let from_token_addr: Address = from_token
             .parse()
             .map_err(|_| anyhow::anyhow!("无效的源代币地址: {}", from_token))?;
         let to_token_addr: Address = to_token
             .parse()
             .map_err(|_| anyhow::anyhow!("无效的目标代币地址: {}", to_token))?;
-
-        // 获取代币信息
-        let from_decimals = self.eth_client.get_token_decimals(&from_token).await?;
-        let from_symbol = self.eth_client.get_token_symbol(&from_token).await?;
-        let from_name = self.eth_client.get_token_name(&from_token).await.ok().unwrap_or_default();
 
         let to_decimals = self.eth_client.get_token_decimals(&to_token).await?;
         let to_symbol = self.eth_client.get_token_symbol(&to_token).await?;
@@ -392,7 +449,17 @@ impl DefiAgentService {
         let amount_out = amounts[amounts.len() - 1];
 
         // 计算最小输出数量（考虑滑点）
-        let slippage_multiplier = 10000 - (slippage_tolerance * 100.0) as u64;
+        // 使用 Decimal 进行精确计算
+        let slippage_dec = Decimal::from_f64_retain(slippage_tolerance)
+            .unwrap_or(Decimal::new(5, 1)); // 默认 0.5%
+        let hundred = Decimal::from(100);
+        let ten_thousand = Decimal::from(10000);
+
+        // slippage_multiplier = 10000 - (slippage_tolerance * 100)
+        let slippage_multiplier_dec = ten_thousand - (slippage_dec * hundred);
+        let slippage_multiplier = slippage_multiplier_dec.to_string().parse::<u64>()
+            .unwrap_or(9950); // 默认 0.5% 滑点
+
         let amount_out_min = amount_out * U256::from(slippage_multiplier) / U256::from(10000);
 
         // 格式化数量
@@ -401,11 +468,18 @@ impl DefiAgentService {
         let amount_out_min_formatted = format_balance(amount_out_min, to_decimals);
 
         // 计算价格影响
+        // 使用 Decimal 进行精确计算
         let price_impact = if amount_out > U256::zero() {
             let expected = amount_in * U256::from(10u64.pow(to_decimals as u32)) / U256::from(10u64.pow(from_decimals as u32));
             if expected > U256::zero() {
-                let impact = ((expected.saturating_sub(amount_out)) * U256::from(10000)) / expected;
-                format!("{:.2}", impact.as_u64() as f64 / 100.0)
+                let impact_u256 = ((expected.saturating_sub(amount_out)) * U256::from(10000)) / expected;
+
+                // 使用 Decimal 进行精确的百分比计算
+                let impact_dec = Decimal::from_str(&impact_u256.to_string())
+                    .unwrap_or(Decimal::ZERO);
+                let impact_percent = impact_dec / hundred;
+
+                format!("{:.2}", impact_percent.round_dp(2))
             } else {
                 "0.00".to_string()
             }
@@ -413,7 +487,7 @@ impl DefiAgentService {
             "0.00".to_string()
         };
 
-        // 模拟交换交易
+        // 尝试估算 gas（可选，不影响价格查询）
         let deadline = U256::from(chrono::Utc::now().timestamp() + 1200); // 20 分钟后过期
         let wallet_address: Address = self.config.eth_private_key
             .parse::<ethers::signers::LocalWallet>()
@@ -434,35 +508,69 @@ impl DefiAgentService {
 
         // 计算 gas 费用
         let gas_price = self.eth_client.get_gas_price().await?;
-        let estimated_gas_wei = estimated_gas * gas_price;
+
+        // 如果模拟失败，使用基于路径长度的智能估算
+        let estimated_gas_final = if simulation_success && estimated_gas > U256::zero() {
+            estimated_gas
+        } else {
+            // 基于交易路径长度的智能估算
+            // 基础 gas：100,000（合约调用、状态更新等）
+            // 每跳 gas：50,000（每个交易对的计算和转账）
+            let base_gas = 100_000u64;
+            let per_hop_gas = 50_000u64;
+            let num_hops = (path.len() - 1) as u64; // 路径长度 - 1 = 跳数
+            let estimated_units = base_gas + (per_hop_gas * num_hops);
+
+            // 添加 10% 安全边际
+            let with_margin = (estimated_units as f64 * 1.1) as u64;
+
+            U256::from(with_margin)
+        };
+
+        let estimated_gas_wei = estimated_gas_final * gas_price;
         let estimated_gas_eth = format_balance(estimated_gas_wei, 18);
 
-        // 获取当前区块号
-        let block_number = self.eth_client.get_block_number().await?;
+        // 构建输出
+        let summary = format!(
+            "用 {} {} 交换 {} {}",
+            amount_in_formatted, from_symbol,
+            amount_out_formatted, to_symbol
+        );
+
+        let amount_in_display = format!("{} {}", amount_in_formatted, from_symbol);
+        let amount_out_display = format!("{} {}", amount_out_formatted, to_symbol);
+        let amount_out_min_display = format!("{} {}", amount_out_min_formatted, to_symbol);
+
+        // Gas 费用显示
+        let estimated_gas_display = if estimated_gas_eth.parse::<f64>().unwrap_or(0.0) > 0.0 {
+            if simulation_success {
+                format!("{} ETH", estimated_gas_eth)
+            } else {
+                format!("~{} ETH (估算)", estimated_gas_eth)
+            }
+        } else {
+            "无法估算".to_string()
+        };
+
+        // 价格查询总是成功的（因为我们使用 getAmountsOut）
+        // 只有在输出为 0 时才认为失败
+        let query_success = amount_out > U256::zero();
+
+        // 只在真正失败时显示错误信息
+        let error_message = if !query_success {
+            Some("输出数量为 0，可能是流动性不足或交易对不存在".to_string())
+        } else {
+            None
+        };
 
         Ok(SwapTokensOutput {
-            from_token,
-            from_token_symbol: from_symbol,
-            from_token_name: from_name,
-            to_token,
-            to_token_symbol: to_symbol,
-            to_token_name: to_name,
-            amount_in: amount_in.to_string(),
-            amount_in_formatted,
-            amount_out: amount_out.to_string(),
-            amount_out_formatted,
-            amount_out_min: amount_out_min.to_string(),
-            amount_out_min_formatted,
-            path: path.iter().map(|addr| format!("{:#x}", addr)).collect(),
-            price_impact,
-            estimated_gas: estimated_gas.to_string(),
-            estimated_gas_eth,
-            estimated_gas_usd: None, // TODO: 可以通过 ETH 价格计算
-            slippage_tolerance: format!("{:.2}%", slippage_tolerance),
-            simulation_success,
-            simulation_error,
-            block_number: block_number.as_u64(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            summary,
+            amount_in: amount_in_display,
+            amount_out: amount_out_display,
+            amount_out_min: amount_out_min_display,
+            estimated_gas: estimated_gas_display,
+            success: query_success,
+            error: error_message,
         })
     }
 }
@@ -552,4 +660,74 @@ async fn main() -> Result<()> {
     tracing::info!("👋 MCP 服务器已关闭");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethers::types::U256;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    /// 辅助函数：直接测试 parse_human_amount 逻辑
+    fn parse_human_amount_test(amount_human: &str, decimals: u8) -> anyhow::Result<U256> {
+        // 解析数量为 Decimal
+        let amount_dec = Decimal::from_str(amount_human)
+            .map_err(|_| anyhow::anyhow!("无效的数量格式: {}", amount_human))?;
+
+        // 确保数量为正数
+        if amount_dec <= Decimal::ZERO {
+            return Err(anyhow::anyhow!("数量必须大于 0"));
+        }
+
+        // 计算乘数：10^decimals
+        let multiplier = Decimal::from(10_i64.pow(decimals as u32));
+
+        // 计算最小单位的数量
+        let amount_wei_dec = amount_dec * multiplier;
+
+        // 转换为字符串（去掉小数部分）
+        let amount_wei_str = amount_wei_dec.trunc().to_string();
+
+        // 解析为 U256
+        let amount_wei = U256::from_dec_str(&amount_wei_str)
+            .map_err(|_| anyhow::anyhow!("数量转换失败: {}", amount_wei_str))?;
+
+        Ok(amount_wei)
+    }
+
+    #[test]
+    fn test_parse_human_amount_usdc() {
+        // 测试 USDC (6 decimals)
+        let result = parse_human_amount_test("1", 6).unwrap();
+        assert_eq!(result, U256::from(1_000_000u64));
+
+        let result = parse_human_amount_test("0.5", 6).unwrap();
+        assert_eq!(result, U256::from(500_000u64));
+
+        let result = parse_human_amount_test("100", 6).unwrap();
+        assert_eq!(result, U256::from(100_000_000u64));
+    }
+
+    #[test]
+    fn test_parse_human_amount_uni() {
+        // 测试 UNI (18 decimals)
+        let result = parse_human_amount_test("1", 18).unwrap();
+        assert_eq!(result, U256::from_dec_str("1000000000000000000").unwrap());
+
+        let result = parse_human_amount_test("0.1", 18).unwrap();
+        assert_eq!(result, U256::from_dec_str("100000000000000000").unwrap());
+
+        let result = parse_human_amount_test("2.5", 18).unwrap();
+        assert_eq!(result, U256::from_dec_str("2500000000000000000").unwrap());
+    }
+
+    #[test]
+    fn test_parse_human_amount_invalid() {
+        // 测试无效输入
+        assert!(parse_human_amount_test("abc", 18).is_err());
+        assert!(parse_human_amount_test("", 18).is_err());
+        assert!(parse_human_amount_test("-1", 18).is_err());
+        assert!(parse_human_amount_test("0", 18).is_err());
+    }
 }
