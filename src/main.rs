@@ -4,6 +4,7 @@ mod ethereum;
 mod tools;
 
 use anyhow::Result;
+use ethers::signers::Signer;
 use rmcp::{
     ErrorData as McpError,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -19,6 +20,7 @@ use crate::ethereum::EthereumClient;
 use crate::tools::{
     GetBalanceInput, GetBalanceOutput, format_balance,
     GetTokenPriceInput, GetTokenPriceOutput, calculate_price,
+    SwapTokensInput, SwapTokensOutput,
 };
 
 /// DeFi Agent 服务
@@ -137,6 +139,37 @@ impl DefiAgentService {
             Err(e) => {
                 tracing::error!("查询价格失败: {}", e);
                 Err(McpError::internal_error(format!("查询价格失败: {}", e), None))
+            }
+        }
+    }
+
+    /// Swap Tokens 工具 - 模拟代币交换
+    #[tool(description = "在 Uniswap V2 上模拟代币交换，返回预估输出和 gas 费用")]
+    async fn swap_tokens(
+        &self,
+        Parameters(input): Parameters<SwapTokensInput>,
+    ) -> Result<CallToolResult, McpError> {
+        tracing::info!(
+            from_token = ?input.from_token,
+            to_token = ?input.to_token,
+            amount = ?input.amount,
+            slippage_tolerance = input.slippage_tolerance,
+            "swap_tokens 工具被调用"
+        );
+
+        // 模拟交换
+        let result = self.simulate_token_swap(input).await;
+
+        match result {
+            Ok(output) => {
+                let response = serde_json::to_string_pretty(&output)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+                Ok(CallToolResult::success(vec![Content::text(response)]))
+            }
+            Err(e) => {
+                tracing::error!("模拟交换失败: {}", e);
+                Err(McpError::internal_error(format!("模拟交换失败: {}", e), None))
             }
         }
     }
@@ -301,6 +334,137 @@ impl DefiAgentService {
             })
         }
     }
+
+    /// 模拟代币交换的内部实现
+    async fn simulate_token_swap(&self, input: SwapTokensInput) -> anyhow::Result<SwapTokensOutput> {
+        use ethers::types::{Address, U256};
+
+        let from_token = input.from_token.clone();
+        let to_token = input.to_token.clone();
+        let amount_str = input.amount.clone();
+        let slippage_tolerance = input.slippage_tolerance;
+
+        tracing::info!(
+            from_token = %from_token,
+            to_token = %to_token,
+            amount = %amount_str,
+            slippage_tolerance = slippage_tolerance,
+            "开始模拟代币交换"
+        );
+
+        // 解析输入数量
+        let amount_in: U256 = amount_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效的数量: {}", amount_str))?;
+
+        // 解析代币地址
+        let from_token_addr: Address = from_token
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效的源代币地址: {}", from_token))?;
+        let to_token_addr: Address = to_token
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效的目标代币地址: {}", to_token))?;
+
+        // 获取代币信息
+        let from_decimals = self.eth_client.get_token_decimals(&from_token).await?;
+        let from_symbol = self.eth_client.get_token_symbol(&from_token).await?;
+        let from_name = self.eth_client.get_token_name(&from_token).await.ok().unwrap_or_default();
+
+        let to_decimals = self.eth_client.get_token_decimals(&to_token).await?;
+        let to_symbol = self.eth_client.get_token_symbol(&to_token).await?;
+        let to_name = self.eth_client.get_token_name(&to_token).await.ok().unwrap_or_default();
+
+        // 构建交换路径
+        let path = vec![from_token_addr, to_token_addr];
+
+        // 获取 Router 地址
+        let router_address = &self.config.uniswap_v2_router;
+
+        // 查询预估输出数量
+        let amounts = self.eth_client
+            .get_amounts_out(router_address, amount_in, path.clone())
+            .await?;
+
+        if amounts.len() < 2 {
+            return Err(anyhow::anyhow!("无效的输出数量"));
+        }
+
+        let amount_out = amounts[amounts.len() - 1];
+
+        // 计算最小输出数量（考虑滑点）
+        let slippage_multiplier = 10000 - (slippage_tolerance * 100.0) as u64;
+        let amount_out_min = amount_out * U256::from(slippage_multiplier) / U256::from(10000);
+
+        // 格式化数量
+        let amount_in_formatted = format_balance(amount_in, from_decimals);
+        let amount_out_formatted = format_balance(amount_out, to_decimals);
+        let amount_out_min_formatted = format_balance(amount_out_min, to_decimals);
+
+        // 计算价格影响
+        let price_impact = if amount_out > U256::zero() {
+            let expected = amount_in * U256::from(10u64.pow(to_decimals as u32)) / U256::from(10u64.pow(from_decimals as u32));
+            if expected > U256::zero() {
+                let impact = ((expected.saturating_sub(amount_out)) * U256::from(10000)) / expected;
+                format!("{:.2}", impact.as_u64() as f64 / 100.0)
+            } else {
+                "0.00".to_string()
+            }
+        } else {
+            "0.00".to_string()
+        };
+
+        // 模拟交换交易
+        let deadline = U256::from(chrono::Utc::now().timestamp() + 1200); // 20 分钟后过期
+        let wallet_address: Address = self.config.eth_private_key
+            .parse::<ethers::signers::LocalWallet>()
+            .map_err(|e| anyhow::anyhow!("无效的私钥: {}", e))?
+            .address();
+
+        let (simulation_success, estimated_gas, simulation_error) = self.eth_client
+            .simulate_swap(
+                router_address,
+                amount_in,
+                amount_out_min,
+                path.clone(),
+                wallet_address,
+                deadline,
+                wallet_address,
+            )
+            .await?;
+
+        // 计算 gas 费用
+        let gas_price = self.eth_client.get_gas_price().await?;
+        let estimated_gas_wei = estimated_gas * gas_price;
+        let estimated_gas_eth = format_balance(estimated_gas_wei, 18);
+
+        // 获取当前区块号
+        let block_number = self.eth_client.get_block_number().await?;
+
+        Ok(SwapTokensOutput {
+            from_token,
+            from_token_symbol: from_symbol,
+            from_token_name: from_name,
+            to_token,
+            to_token_symbol: to_symbol,
+            to_token_name: to_name,
+            amount_in: amount_in.to_string(),
+            amount_in_formatted,
+            amount_out: amount_out.to_string(),
+            amount_out_formatted,
+            amount_out_min: amount_out_min.to_string(),
+            amount_out_min_formatted,
+            path: path.iter().map(|addr| format!("{:#x}", addr)).collect(),
+            price_impact,
+            estimated_gas: estimated_gas.to_string(),
+            estimated_gas_eth,
+            estimated_gas_usd: None, // TODO: 可以通过 ETH 价格计算
+            slippage_tolerance: format!("{:.2}%", slippage_tolerance),
+            simulation_success,
+            simulation_error,
+            block_number: block_number.as_u64(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        })
+    }
 }
 
 /// 服务器处理器实现
@@ -316,6 +480,7 @@ impl ServerHandler for DefiAgentService {
                  支持的功能：\n\
                  - get_balance: 查询 ETH 和 ERC20 代币余额\n\
                  - get_token_price: 从 Uniswap V2 查询代币价格\n\
+                 - swap_tokens: 模拟代币交换，返回预估输出和 gas 费用\n\
                  - echo: 测试连接\n\
                  - ping: 健康检查\n\
                  更多功能即将推出..."

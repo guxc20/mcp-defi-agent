@@ -250,8 +250,18 @@ impl EthereumClient {
             .get_block_number()
             .await
             .map_err(|e| DeFiError::RpcError(e.to_string()))?;
-        
+
         Ok(block_number)
+    }
+
+    /// 获取当前 gas 价格
+    pub async fn get_gas_price(&self) -> Result<U256> {
+        let gas_price = self.provider
+            .get_gas_price()
+            .await
+            .map_err(|e| DeFiError::RpcError(e.to_string()))?;
+
+        Ok(gas_price)
     }
     
     /// 获取链 ID
@@ -399,6 +409,160 @@ impl EthereumClient {
         tracing::debug!(token0 = %token0, token1 = %token1, "交易对代币查询成功");
 
         Ok((token0, token1))
+    }
+
+    /// 获取交换输出数量（通过 Uniswap V2 Router）
+    ///
+    /// # 参数
+    ///
+    /// * `router_address` - Uniswap V2 Router 地址
+    /// * `amount_in` - 输入数量
+    /// * `path` - 交换路径（代币地址数组）
+    ///
+    /// # 返回
+    ///
+    /// 返回输出数量数组，最后一个元素是最终输出数量
+    pub async fn get_amounts_out(
+        &self,
+        router_address: &str,
+        amount_in: U256,
+        path: Vec<Address>,
+    ) -> Result<Vec<U256>> {
+        tracing::debug!(
+            router_address = %router_address,
+            amount_in = %amount_in,
+            path_length = path.len(),
+            "查询交换输出数量"
+        );
+
+        // 解析 Router 地址
+        let router_address_parsed: Address = router_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(router_address.to_string()))?;
+
+        // 创建 Router 合约实例
+        let router = super::contracts::uniswap::UniswapV2Router::new(
+            router_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 查询输出数量
+        let amounts = router
+            .get_amounts_out(amount_in, path)
+            .call()
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+
+        tracing::debug!(amounts_count = amounts.len(), "输出数量查询成功");
+
+        Ok(amounts)
+    }
+
+    /// 模拟代币交换（使用 eth_call）
+    ///
+    /// # 参数
+    ///
+    /// * `router_address` - Uniswap V2 Router 地址
+    /// * `amount_in` - 输入数量
+    /// * `amount_out_min` - 最小输出数量
+    /// * `path` - 交换路径
+    /// * `to` - 接收地址
+    /// * `deadline` - 截止时间
+    /// * `from` - 发送者地址
+    ///
+    /// # 返回
+    ///
+    /// 返回模拟结果和预估 gas
+    pub async fn simulate_swap(
+        &self,
+        router_address: &str,
+        amount_in: U256,
+        amount_out_min: U256,
+        path: Vec<Address>,
+        to: Address,
+        deadline: U256,
+        from: Address,
+    ) -> Result<(bool, U256, Option<String>)> {
+        tracing::debug!(
+            router_address = %router_address,
+            amount_in = %amount_in,
+            amount_out_min = %amount_out_min,
+            from = %from,
+            to = %to,
+            "模拟代币交换"
+        );
+
+        // 解析 Router 地址
+        let router_address_parsed: Address = router_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(router_address.to_string()))?;
+
+        // 创建 Router 合约实例
+        let router = super::contracts::uniswap::UniswapV2Router::new(
+            router_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 构建交易调用
+        let call = router
+            .swap_exact_tokens_for_tokens(amount_in, amount_out_min, path, to, deadline)
+            .from(from);
+
+        // 尝试估算 gas
+        match call.estimate_gas().await {
+            Ok(gas) => {
+                tracing::debug!(estimated_gas = %gas, "交换模拟成功");
+                Ok((true, gas, None))
+            }
+            Err(e) => {
+                let error_msg = e.to_string();
+                tracing::warn!(error = %error_msg, "交换模拟失败");
+                Ok((false, U256::zero(), Some(error_msg)))
+            }
+        }
+    }
+
+    /// 获取 ERC20 代币授权额度
+    ///
+    /// # 参数
+    ///
+    /// * `token_address` - 代币地址
+    /// * `owner` - 所有者地址
+    /// * `spender` - 支出者地址（通常是 Router 地址）
+    pub async fn get_allowance(
+        &self,
+        token_address: &str,
+        owner: Address,
+        spender: Address,
+    ) -> Result<U256> {
+        tracing::debug!(
+            token_address = %token_address,
+            owner = %owner,
+            spender = %spender,
+            "查询代币授权额度"
+        );
+
+        // 解析代币地址
+        let token_address_parsed: Address = token_address
+            .parse()
+            .map_err(|_| DeFiError::InvalidAddress(token_address.to_string()))?;
+
+        // 创建 ERC20 合约实例
+        let token = super::contracts::erc20::ERC20Contract::new(
+            token_address_parsed,
+            self.provider.clone(),
+        );
+
+        // 查询授权额度
+        let allowance = token
+            .allowance(owner, spender)
+            .call()
+            .await
+            .map_err(|e| DeFiError::ContractError(e.to_string()))?;
+
+        tracing::debug!(allowance = %allowance, "授权额度查询成功");
+
+        Ok(allowance)
     }
 }
 
