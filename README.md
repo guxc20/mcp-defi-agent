@@ -191,15 +191,21 @@ npx @modelcontextprotocol/inspector cargo run --manifest-path /path/to/mcp-defi-
 {
   "mcpServers": {
     "defi-agent": {
-      "command": "cargo",
-      "args": [
-        "run",
-        "--manifest-path",
-        "/absolute/path/to/mcp-defi-agent/Cargo.toml"
-      ]
+      "command": "/path/mcp-defi-agent/target/release/mcp-defi-agent",
+      "args": [],
+      "env": {
+        "ETH_RPC_URL": "https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY",
+        "ETH_PRIVATE_KEY": "your_private_key_here",
+        "CHAIN_ID": "1",
+        "MCP_HOST": "127.0.0.1",
+        "MCP_PORT": "3000",
+        "UNISWAP_V2_ROUTER": "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D",
+        "WETH_ADDRESS": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+      }
     }
   }
 }
+
 ```
 
 ## 项目结构
